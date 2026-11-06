@@ -51,7 +51,7 @@ class MessageCounter:
             return
         
         self.msg_count += 1
-        if self.msg_count % 100 == 0:
+        if self.msg_count % 1_000 == 0:
             print(f'토픽 {msg.topic()}의 {self.msg_count}개 메시지 전송 완료.')
             print(f'최근 전송 메시지: {msg.value()}')
 
@@ -73,6 +73,8 @@ async def produce_trade(msg):
         'trade_volume': msg['trade_volume'],
         'trade_timestamp': msg['trade_timestamp'],
         'timestamp': msg['timestamp'],
+        'ask_bid': msg['ask_bid'],
+        'sequential_id': msg['sequential_id'],
         'source': msg['source'],
         'start': int(datetime.now().timestamp()),
     }

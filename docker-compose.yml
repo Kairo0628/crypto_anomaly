@@ -108,9 +108,16 @@ services:
     depends_on:
       <<: *broker-depends_on
 
+  producer:
+    container_name: producer
+    build: ./producer
+    command: python -u main.py
+    depends_on:
+      <<: *broker-depends_on
+
   #test-container:
     #container_name: test-container
     #build: ./dev/test
-    #command: python -u main.py
+    #command: python -u kafka_detector.py
     #depends_on:
     #  <<: *broker-depends_on
