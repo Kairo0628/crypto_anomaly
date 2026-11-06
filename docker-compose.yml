@@ -115,6 +115,15 @@ services:
     depends_on:
       <<: *broker-depends_on
 
+  kafka-anomaly-detector:
+    container_name: kafka-anomaly-detector
+    build: ./kafka_anomaly_detector
+    command: python -u kafka_consumer.py
+    depends_on:
+      <<: *broker-depends_on
+      producer:
+        condition: service_started
+
   #test-container:
     #container_name: test-container
     #build: ./dev/test

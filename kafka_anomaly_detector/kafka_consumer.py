@@ -1,0 +1,126 @@
+"""
+코드 실행: python -u main.py
+
+메시지를 받아 트랜잭션 처리
+각 메시지는 두 개의 이상 감지기를 통해 이상 여부 판단
+alert: 이상 감지된 경우 update()의 결과는 dict. 그렇지 않으면 None
+이상 감지된 메시지는 anomaly_kafka 토픽으로 재전송
+트랜잭션이 실패하는 경우 consumer offset 되돌리기 및 감지기 메모리 복구
+"""
+
+import json
+import traceback
+
+from confluent_kafka import Consumer, Producer, TopicPartition
+
+from Detectors import PriceDetector, VolumeDetector
+from SlackAlert import send_slack_alert
+
+BOOTSTRAP_SERVERS = 'broker1:9092,broker2:9092,broker3:9092'
+INPUT_TOPIC = 'anomaly_trade'
+OUTPUT_TOPIC = 'anomaly_kafka'
+
+consumer = Consumer(
+    {
+        'bootstrap.servers': BOOTSTRAP_SERVERS,
+        'group.id': 'anomaly_detector',
+        'auto.offset.reset': 'earliest',
+        'enable.auto.commit': False,
+        'isolation.level': 'read_committed'
+    }
+)
+consumer.subscribe([INPUT_TOPIC])
+
+producer = Producer(
+    {
+        'bootstrap.servers': BOOTSTRAP_SERVERS,
+        'transactional.id': 'anomaly_producer',
+        'enable.idempotence': True,
+        'acks': -1,
+        'max.in.flight.requests.per.connection': 5
+    }
+)
+producer.init_transactions()
+
+detectors = [PriceDetector(), VolumeDetector()]
+
+def main():
+    try:
+        print('이상 감지 시작')
+
+        count = 0
+        while True:
+            msg = consumer.poll(1.)
+
+            if not msg:
+                continue
+
+            if msg.error():
+                print(f'메시지 소비 중 오류 발생: {msg.error()}')
+
+                continue
+
+            alerts = []
+            snapshots = []
+
+            producer.begin_transaction()
+
+            try:
+                data = json.loads(msg.value().decode())
+                code = data['code']
+
+                snapshots = [detector.snapshot(code) for detector in detectors]
+
+                for detector in detectors:
+                    alert = detector.update(data)
+
+                    if alert:
+                        alerts.append(alert)
+
+                        producer.produce(
+                            topic = OUTPUT_TOPIC,
+                            key = data['code'].encode(),
+                            value = json.dumps(alert).encode()
+                        )
+
+                producer.send_offsets_to_transaction(
+                    [
+                        TopicPartition(
+                            msg.topic(),
+                            msg.partition(),
+                            msg.offset() + 1
+                        )
+                    ],
+                    consumer.consumer_group_metadata()
+                )
+
+                producer.commit_transaction()
+
+            except Exception:
+                print('트랜잭션 처리 도중 오류 발생')
+                traceback.print_exc()
+
+                producer.abort_transaction()
+
+                for detector, snapshot in zip(detectors, snapshots):
+                    detector.restore(code, snapshot)
+
+                consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+
+                continue
+
+            for alert in alerts:
+                send_slack_alert(alert)
+
+            count += 1
+            if count % 100 == 0:
+                print(f'{count}건의 메시지 처리됨. 최근 메시지: {data}')
+
+    except KeyboardInterrupt:
+        print('이상 감지 종료됨')
+
+    finally:
+        consumer.close()
+    
+if __name__ == '__main__':
+    main()
