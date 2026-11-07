@@ -72,16 +72,17 @@ def main():
                 snapshots = [detector.snapshot(code) for detector in detectors]
 
                 for detector in detectors:
-                    alert = detector.update(data)
+                    alert_msg, is_alert = detector.update(data)
 
-                    if alert:
-                        alerts.append(alert)
-
+                    if alert_msg:
                         producer.produce(
                             topic = OUTPUT_TOPIC,
                             key = data['code'].encode(),
-                            value = json.dumps(alert).encode()
+                            value = json.dumps(alert_msg).encode()
                         )
+                    
+                    if is_alert:
+                        alerts.append(alert_msg)
 
                 producer.send_offsets_to_transaction(
                     [

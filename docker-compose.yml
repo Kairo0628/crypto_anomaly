@@ -127,6 +127,6 @@ services:
   #test-container:
     #container_name: test-container
     #build: ./dev/test
-    #command: python -u kafka_detector.py
+    #command: python -u kafka_consumer.py
     #depends_on:
     #  <<: *broker-depends_on

@@ -95,7 +95,7 @@ class VolumeDetector:
         self.totals.setdefault(code, 0.)
 
         if window and trade_timestamp < window[-1][0]:
-            return None
+            return None, None
         
         self.evict(code, window, trade_timestamp)
 
@@ -111,23 +111,28 @@ class VolumeDetector:
         base_amount = total_amount - current_amount
 
         if base_amount < self.min_base_amount:
-            return None
+            return None, None
 
         volume_change_rate = current_amount / total_amount * 100
 
         prev_alert_time = self.alert_time.get(code)
         is_cooldown = prev_alert_time is None or trade_timestamp - prev_alert_time >= self.cooldown * 1000
 
-        if volume_change_rate >= self.threshold and is_cooldown:
-            self.alert_time[code] = trade_timestamp
-
-            return {
+        if volume_change_rate >= self.threshold:
+            return_msg = {
                 **msg,
                 'anomaly_type': 'volume',
                 'change_rate': round(volume_change_rate, 4)
             }
+
+            if is_cooldown:
+                self.alert_time[code] = trade_timestamp
+
+                return return_msg, True
+            
+            return return_msg, None
         
-        return None
+        return None, None
 
 class PriceDetector:
     """
@@ -198,12 +203,12 @@ class PriceDetector:
         window = self.windows.setdefault(code, deque())
 
         if window and trade_timestamp < window[-1][0]:
-
-            return None
+            return None, None
         
         self.evict(window, trade_timestamp)
 
         return_msg = None
+        alert = None
         if window:
             _, ref_price = window[0]
             price_change_rate = (trade_price - ref_price) / ref_price * 100
@@ -211,18 +216,21 @@ class PriceDetector:
             prev_alert_time = self.alert_time.get(code)
             is_cooldown = prev_alert_time is None or trade_timestamp - prev_alert_time >= self.cooldown * 1000
 
-            if abs(price_change_rate) >= self.threshold and is_cooldown:
-                self.alert_time[code] = trade_timestamp
+            if abs(price_change_rate) >= self.threshold:
+
+                if is_cooldown:
+                    self.alert_time[code] = trade_timestamp
+                    alert = True
 
                 return_msg = {
                     **msg,
                     'anomaly_type': 'price',
-                    'change_rate': price_change_rate
+                    'change_rate': round(price_change_rate, 4)
                 }
 
         window.append([trade_timestamp, trade_price])
 
-        return return_msg
+        return return_msg, alert
 
 if __name__ == '__main__':
     detector = PriceDetector()
