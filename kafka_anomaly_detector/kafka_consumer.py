@@ -10,6 +10,7 @@ alert: 이상 감지된 경우 update()의 결과는 dict. 그렇지 않으면 N
 
 import json
 import traceback
+from datetime import datetime
 
 from confluent_kafka import Consumer, Producer, TopicPartition
 
@@ -75,6 +76,8 @@ def main():
                     alert_msg, is_alert = detector.update(data)
 
                     if alert_msg:
+                        alert_msg['end'] = int(datetime.now().timestamp())
+                        
                         producer.produce(
                             topic = OUTPUT_TOPIC,
                             key = data['code'].encode(),

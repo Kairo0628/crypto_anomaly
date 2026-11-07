@@ -124,6 +124,22 @@ services:
       producer:
         condition: service_started
 
+  spark-anomaly-detector:
+    container_name: spark-anomaly-detector
+    #build: ./spark_anomaly_detector
+    build: ./dev/test
+    command: /opt/spark/bin/spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.3 /opt/spark/spark_detector.py
+    ports:
+      - 4040:4040
+
+    volumes:
+      - ./data/spark-checkpoint:/opt/spark/spark-checkpoint
+    
+    depends_on:
+      <<: *broker-depends_on
+      producer:
+        condition: service_started
+
   #test-container:
     #container_name: test-container
     #build: ./dev/test
