@@ -14,20 +14,21 @@ MIN_BASE_AMOUNT = 10_000_000
 COOLDOWN = 60
 VOLUME_THRESHOLD = 33
 PRICE_THRESHOLD = 1.
+
 BOOTSTRAP_SERVERS = 'broker1:9092,broker2:9092,broker3:9092'
+INPUT_TOPIC = 'anomaly_trade'
+OUTPUT_TOPIC = 'anomaly_spark'
 
 class AnomalyDetector(StatefulProcessor):
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
     def init(self, handle: StatefulProcessorHandle):
         self.handle = handle
 
-        # 1. 거래량
-        # - window(timestamp, ask_bid, amount)
-        # - total
-        # - cooldown
-        #
-        # 2. 체결가
-        # - window(timestamp, price)
-        # - cooldown 담을 곳
+        run_id_schema = StructType([StructField('run_id', StringType(), True)])
+        self.run_state = handle.getValueState('run_id', run_id_schema)
 
         volume_window_schema = StructType(
             [
@@ -36,11 +37,9 @@ class AnomalyDetector(StatefulProcessor):
                 StructField('amount', DoubleType(), True),
             ]
         )
-        volume_total_schema = StructType([StructField('total', DoubleType(), True)])
         #cooldown_schema = StructType([StructField('cooldown', LongType(), True)])
 
         self.volume_window = handle.getListState('volume_window', volume_window_schema)
-        self.volume_total = handle.getValueState('volume_total', volume_total_schema)
         #self.volume_cooldown = handle.getValueState('volume_cooldown', cooldown_schema)
 
         price_window_schema = StructType(
@@ -55,79 +54,78 @@ class AnomalyDetector(StatefulProcessor):
         #self.price_cooldown = handle.getValueState('price_cooldown', cooldown_schema)
 
     def handleInputRows(self, key, rows, timerValues) -> Iterator[Row]:
+        run_id = self.run_state.get()
+        if run_id is None or run_id[0] != self.run_id:
+            self.volume_window.clear()
+            self.price_window.clear()
+            self.run_state.update((self.run_id, ))
+
         output = []
 
-        for row in rows:
+        # 상태 변수 가져오기
+        volume_window = deque()
+        if self.volume_window.exists():
+            for i in self.volume_window.get():
+                volume_window.append([i[0], i[1], i[2]])
+            #volume_cooldown = self.volume_cooldown.get()
+
+        price_window = deque()
+        if self.price_window.exists():
+            for i in self.price_window.get():
+                price_window.append([i[0], i[1]])
+            #price_cooldown = self.price_cooldown.get()
+
+        # 이상 감지 시작
+        sorted_rows = sorted(rows, key = lambda row: [row.trade_timestamp, row.sequential_id])
+        for row in sorted_rows:
+            if volume_window and row.trade_timestamp < volume_window[-1][0]:
+                continue
+
             trade_price = row.trade_price
             trade_volume = row.trade_volume
-            timestamp = row.trade_timestamp
+            trade_timestamp = row.trade_timestamp
             ask_bid = row.ask_bid
-
             amount = trade_price * trade_volume
 
             # 거래량 이상 감지
-            volume_window = deque()
-            if self.volume_window.exists():
-                for i in self.volume_window.get():
-                    volume_window.append([i[0], i[1], i[2]])
-                volume_total = self.volume_total.get()[0]
-                #volume_cooldown = self.volume_cooldown.get()
-
-            else:
-                volume_total = 0
-                #volume_cooldown = 0
-
-            limit = timestamp - WINDOW_LENGTH * 1000
+            limit = trade_timestamp - WINDOW_LENGTH * 1000
             while volume_window and volume_window[0][0] < limit:
-                volume_total -= volume_window.popleft()[2]
+                volume_window.popleft()
 
-            if volume_window and volume_window[-1][0] == timestamp and volume_window[-1][1] == ask_bid:
+            if volume_window and volume_window[-1][0] == trade_timestamp and volume_window[-1][1] == ask_bid:
                 volume_window[-1][2] += amount
             else:
-                volume_window.append([timestamp, ask_bid, amount])
-            self.volume_window.put([(i[0], i[1], i[2], ) for i in volume_window])
-
-            volume_total += amount
-            self.volume_total.update((volume_total, ))
+                volume_window.append([trade_timestamp, ask_bid, amount])
+            total_amount = sum(i[2] for i in volume_window)
 
             curr_amount = volume_window[-1][2]
-            base_amount = volume_total - curr_amount
-
-            volume_rate = curr_amount / volume_total * 100
+            amount_rate = curr_amount / total_amount * 100
             #is_cooldown = not volume_cooldown or timestamp - volume_cooldown >= COOLDOWN * 1000
 
             #if volume_rate >= VOLUME_THRESHOLD and is_cooldown:
-            if volume_rate >= VOLUME_THRESHOLD and base_amount >= MIN_BASE_AMOUNT:
+            if amount_rate >= VOLUME_THRESHOLD and total_amount - curr_amount >= MIN_BASE_AMOUNT:
                 output.append(
                     Row(
                         code = key[0],
                         trade_price = trade_price,
                         trade_volume = trade_volume,
-                        trade_timestamp = timestamp,
+                        trade_timestamp = trade_timestamp,
                         timestamp = row.timestamp,
                         ask_bid = ask_bid,
                         sequential_id = row.sequential_id,
                         source = row.source,
                         start = row.start,
                         anomaly_type = 'volume',
-                        change_rate = round(volume_rate, 4),
+                        change_rate = round(amount_rate, 4),
                         end = int(datetime.now().timestamp())
                     )
                 )
 
             # 체결가 이상 감지
-            price_window = deque()
-            if self.price_window.exists():
-                for i in self.price_window.get():
-                    price_window.append([i[0], i[1]])
-                #price_cooldown = self.price_cooldown.get()
-            
-            #else:
-                #price_cooldown = 0
-
-                while price_window and price_window[0][0] < limit:
-                    price_window.popleft()
+            while price_window and price_window[0][0] < limit:
+                price_window.popleft()
                 
+            if price_window:
                 _, ref_price = price_window[0]
                 price_change_rate = (trade_price - ref_price) / ref_price * 100
                 #is_cooldown = not price_cooldown or timestamp - price_cooldown >= COOLDOWN * 1000
@@ -139,7 +137,7 @@ class AnomalyDetector(StatefulProcessor):
                             code = key[0],
                             trade_price = trade_price,
                             trade_volume = trade_volume,
-                            trade_timestamp = timestamp,
+                            trade_timestamp = trade_timestamp,
                             timestamp = row.timestamp,
                             ask_bid = ask_bid,
                             sequential_id = row.sequential_id,
@@ -151,8 +149,10 @@ class AnomalyDetector(StatefulProcessor):
                         )
                     )
             
-            price_window.append([timestamp, trade_price])
-            self.price_window.put([(i[0], i[1], ) for i in price_window])
+            price_window.append([trade_timestamp, trade_price])
+
+        self.volume_window.put([(i[0], i[1], i[2], ) for i in volume_window])
+        self.price_window.put([(i[0], i[1], ) for i in price_window])
 
         yield from iter(output)
 
@@ -174,7 +174,7 @@ if __name__ == '__main__':
     input_df = spark.readStream\
         .format('kafka')\
         .option('kafka.bootstrap.servers', BOOTSTRAP_SERVERS)\
-        .option('subscribe', 'anomaly_trade')\
+        .option('subscribe', INPUT_TOPIC)\
         .option('startingOffsets', 'earliest')\
         .load()
     
@@ -216,7 +216,7 @@ if __name__ == '__main__':
                     .select(f.col('values.*'))\
                     .groupby('code')\
                     .transformWithState(
-                        statefulProcessor = AnomalyDetector(),
+                        statefulProcessor = AnomalyDetector(run_id = datetime.date()),
                         outputStructType = output_schema,
                         outputMode = 'update',
                         timeMode = 'None'
@@ -226,7 +226,7 @@ if __name__ == '__main__':
                     .writeStream\
                     .format('kafka')\
                     .option('kafka.bootstrap.servers', BOOTSTRAP_SERVERS)\
-                    .option('topic', 'anomaly_spark')\
+                    .option('topic', OUTPUT_TOPIC)\
                     .option('checkpointLocation', '/opt/spark/spark-checkpoint')\
                     .start()
         
