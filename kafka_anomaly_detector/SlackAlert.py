@@ -29,7 +29,7 @@ def send_slack_alert(msg):
     hms = (second_timestamp + timedelta(hours = 9)).time()
 
     params = {
-        'text': f'''*{msg['code']}종목 {anomaly_type} 감지*
+        'text': f'''*{msg['code']} 종목 {anomaly_type} 감지*
         - :calendar: 거래 일시: {ymd} {hms}
         - :dollar: 체결가: {msg['trade_price']}
         - :receipt: 거래량: {msg['trade_volume']}

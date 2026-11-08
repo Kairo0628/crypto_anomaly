@@ -51,9 +51,9 @@ def main():
 
         count = 0
         while True:
-            msg = consumer.poll(1.)
+            msg = consumer.poll(0.1)
 
-            if not msg:
+            if msg is None:
                 continue
 
             if msg.error():

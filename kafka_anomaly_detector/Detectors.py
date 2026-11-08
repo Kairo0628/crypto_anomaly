@@ -5,7 +5,7 @@ PRICE_THRESHOLD = 1.
 PRICE_COOLDOWN = 60.
 
 VOLUME_WINDOW_LENGTH = 60.
-VOLUME_THRESHOLD = 30.
+VOLUME_THRESHOLD = 33.
 VOLUME_COOLDOWN = 60.
 MIN_BASE_AMOUNT = 10_000_000
 
@@ -26,7 +26,6 @@ class VolumeDetector:
         self.min_base_amount = min_base_amount
 
         self.windows = {} # {'code', 'ask_bid', 'amount'}
-        self.totals = {} # 동일 윈도우(종목)의 amount 합계
         self.alert_time = {} # 각 종목별 가장 최근 이상 감지 시간
 
     def evict(self, code, window, timestamp):
@@ -38,10 +37,7 @@ class VolumeDetector:
         limit = timestamp - self.window_length * 1000
 
         while window and window[0][0] < limit:
-            self.totals[code] -= window.popleft()[2]
-
-        if not window:
-            self.totals[code] = 0.
+            window.popleft()[2]
 
     def snapshot(self, code):
         """
@@ -53,19 +49,16 @@ class VolumeDetector:
 
         return (
             [list(item) for item in window] if window is not None else None,
-            self.totals.get(code),
             self.alert_time.get(code)    
         )
     
     def restore(self, code, snapshot):
-        window, total, alert_time = snapshot
+        window, alert_time = snapshot
 
         if window is None:
-            self.window.pop(code, None)
-            self.totals.pop(code, None)
+            self.windows.pop(code, None)
         else:
             self.windows[code] = deque(window)
-            self.totals[code] = total
 
         if alert_time is None:
             self.alert_time.pop(code, None)
@@ -80,7 +73,7 @@ class VolumeDetector:
             만약 이전 거래가 분할 거래였던 경우(동일 code 및 timestamp) 해당 값에 추가
         2. 총 거래 대금(totals) 업데이트
         3. 이상 감지
-            - 현재 거래 대금이 총 거래 대금의 30% 이상인 경우
+            - 현재 거래 대금이 총 거래 대금의 33% 이상인 경우
             - 종목별 cooldown이 지난 경우
             - 거래 대금 합계가 최소 10_000_000 이상인 경우(큐에 데이터가 적은 경우 감지되는 것을 방지)
         4. 이상 감지된 메시지에 이상 정보 및 비율을 추가하여 반환
@@ -92,7 +85,6 @@ class VolumeDetector:
         amount = msg['trade_price'] * msg['trade_volume']
 
         window = self.windows.setdefault(code, deque())
-        self.totals.setdefault(code, 0.)
 
         if window and trade_timestamp < window[-1][0]:
             return None, None
@@ -104,25 +96,23 @@ class VolumeDetector:
         else:
             window.append([trade_timestamp, ask_bid, amount])
 
-        self.totals[code] += amount
-
         current_amount = window[-1][2]
-        total_amount = self.totals[code]
+        total_amount = sum(i[2] for i in window)
         base_amount = total_amount - current_amount
 
         if base_amount < self.min_base_amount:
             return None, None
 
-        volume_change_rate = current_amount / total_amount * 100
+        amount_rate = current_amount / total_amount * 100
 
         prev_alert_time = self.alert_time.get(code)
         is_cooldown = prev_alert_time is None or trade_timestamp - prev_alert_time >= self.cooldown * 1000
 
-        if volume_change_rate >= self.threshold:
+        if amount_rate >= self.threshold:
             return_msg = {
                 **msg,
                 'anomaly_type': 'volume',
-                'change_rate': round(volume_change_rate, 4)
+                'change_rate': round(amount_rate, 4)
             }
 
             if is_cooldown:
@@ -177,12 +167,12 @@ class PriceDetector:
     def restore(self, code, snapshot):
         window, alert_time = snapshot
 
-        if window is not None:
+        if window is None:
             self.windows.pop(code, None)
         else:
             self.windows[code] = deque(window)
 
-        if alert_time is not None:
+        if alert_time is None:
             self.alert_time.pop(code, None)
         else:
             self.alert_time[code] = alert_time
@@ -192,7 +182,7 @@ class PriceDetector:
         이상 감지 수행
 
         1. Window 업데이트 - 종목별 윈도우에 값을 추가하고 갱신한다.
-        2. 현재 체결가가 첫 체결가에서 1% 이상 변동된 경우 및 종목별 cooldown이 지난 경우 이상으로 감지
+        2. 현재 체결가가 가장 오래된 체결가에서 1% 이상 변동된 경우 및 종목별 cooldown이 지난 경우 이상으로 감지
         3. 이상 감지된 메시지에 이상 정보 및 비율을 추가하여 반환
         """
 
