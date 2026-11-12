@@ -73,7 +73,7 @@ def read_last_message(consumer: Consumer, topic, partition, timeout = 10.):
         if msg.error():
             raise RuntimeError(f'파티션 {partition} 읽기 오류. {msg.error()}')
         
-        return json.loads(msg.value())
+        return json.loads(msg.value())['payload']
     
     raise TimeoutError(f'파티션 {partition} 메시지를 시간 내에 읽지 못했습니다.')
 
@@ -114,6 +114,7 @@ def get_checkpoints(topic = TOPIC_RAW, partition_map = CRYPTO_PARTITION_MAP):
                 checkpoints[code] = None
 
                 continue
+                
 
             if msg.get('code') != code:
                 raise ValueError(f'파티션에 포함된 종목이 맞지 않습니다. 예상: {code}, 실제: {msg.get('code')}')

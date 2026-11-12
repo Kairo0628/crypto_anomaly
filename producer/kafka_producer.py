@@ -4,7 +4,7 @@ from datetime import datetime
 
 from confluent_kafka import Producer
 
-from config import BOOTSTRAP_SERVERS, TOPIC_RAW, TOPIC_ANOMALY, CRYPTO_PARTITION_MAP
+from config import BOOTSTRAP_SERVERS, TOPIC_RAW, TOPIC_ANOMALY, CRYPTO_PARTITION_MAP, RAW_SCHEMA, ANOMALY_SCHEMA
 
 PRODUCE_RETRY = 3
 
@@ -26,7 +26,7 @@ producer = Producer(
             'compression.type': 'lz4',
 
             'linger.ms': 5,
-            'batch.size': 1600, # Raw: 약 500B, 최대 3개 정도의 데이터 한 번에 처리
+            'batch.size': 6000, # Raw: 약 1.73KB(3개 정도), Anomaly: 약 880B(6개 정도)
             'retries': 4,
             'retry.backoff.ms': 100,
             'retry.backoff.max.ms': 400,
@@ -79,18 +79,38 @@ async def produce_trade(msg):
         'start': int(datetime.now().timestamp()),
     }
 
+    anomaly_with_schema = {
+        'schema': {
+        'type': 'struct',
+        'name': TOPIC_ANOMALY,
+        'optional': False,
+        'fields': ANOMALY_SCHEMA
+        },
+        'payload': anomaly_msg
+    }
+
     producer.produce(
         topic = TOPIC_ANOMALY,
         key = code.encode(),
-        value = json.dumps(anomaly_msg).encode(),
+        value = json.dumps(anomaly_with_schema).encode(),
         partition = partition,
         on_delivery = anomaly_counter.delivery_callback,
     )
 
+    msg_with_schema = {
+        'schema': {
+        'type': 'struct',
+        'name': TOPIC_RAW,
+        'optional': False,
+        'fields': RAW_SCHEMA
+        },
+        'payload': msg
+    }
+
     producer.produce(
         topic = TOPIC_RAW,
         key = code.encode(),
-        value = json.dumps(msg).encode(),
+        value = json.dumps(msg_with_schema).encode(),
         partition = partition,
         on_delivery = raw_counter.delivery_callback,
     )
@@ -107,10 +127,20 @@ async def produce_backfill(code, trades):
     partition = CRYPTO_PARTITION_MAP[code]
 
     for i, trade in enumerate(trades):
+        msg_with_schema = {
+            'schema': {
+            'type': 'struct',
+            'name': TOPIC_RAW,
+            'optional': False,
+            'fields': RAW_SCHEMA
+            },
+            'payload': trade
+        }
+
         producer.produce(
             topic = TOPIC_RAW,
             key = code.encode(),
-            value = json.dumps(trade).encode(),
+            value = json.dumps(msg_with_schema).encode(),
             partition = partition,
             on_delivery = raw_counter.delivery_callback,
         )

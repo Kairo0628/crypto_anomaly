@@ -2,6 +2,7 @@ from collections import deque
 from collections.abc import Iterator
 from datetime import datetime
 import traceback
+import json
 
 from pyspark import SparkConf
 from pyspark.sql import SparkSession, Row
@@ -19,15 +20,44 @@ BOOTSTRAP_SERVERS = 'broker1:9092,broker2:9092,broker3:9092'
 INPUT_TOPIC = 'anomaly_trade'
 OUTPUT_TOPIC = 'anomaly_spark'
 
+CRYPTO_PARTITION_MAP = {
+    'KRW-BTC': 0,
+    'KRW-ETH': 1,
+    'KRW-XRP': 2,
+    'KRW-SOL': 3
+}
+
+ALERT_SCHEMA = {
+    'type': 'struct',
+    'name': 'anomaly_spark',
+    'optional': False,
+    'fields': [
+        {'type': 'string', 'optional': False, 'field': 'code'},
+        {'type': 'int64', 'optional': False, 'field': 'trade_price'},
+        {'type': 'double', 'optional': False, 'field': 'trade_volume'},
+        {'type': 'int64',  'optional': False, 'field': 'trade_timestamp'},
+        {'type': 'int64',  'optional': False,  'field': 'timestamp'},
+        {'type': 'string', 'optional': False, 'field': 'ask_bid'},
+        {'type': 'int64',  'optional': False, 'field': 'sequential_id'},
+        {'type': 'string', 'optional': False,  'field': 'source'},
+        {'type': 'int64',  'optional': False, 'field': 'start'},
+        {'type': 'string', 'optional': False, 'field': 'anomaly_type'},
+        {'type': 'double', 'optional': False, 'field': 'change_rate'},
+        {'type': 'int64',  'optional': False, 'field': 'end'},
+    ],
+}
+
 class AnomalyDetector(StatefulProcessor):
     def __init__(self, run_id):
         super().__init__()
         self.run_id = run_id
 
+        print('Run ID:', self.run_id)
+
     def init(self, handle: StatefulProcessorHandle):
         self.handle = handle
 
-        run_id_schema = StructType([StructField('run_id', StringType(), True)])
+        run_id_schema = StructType([StructField('run_id', LongType(), True)])
         self.run_state = handle.getValueState('run_id', run_id_schema)
 
         volume_window_schema = StructType(
@@ -54,13 +84,17 @@ class AnomalyDetector(StatefulProcessor):
         #self.price_cooldown = handle.getValueState('price_cooldown', cooldown_schema)
 
     def handleInputRows(self, key, rows, timerValues) -> Iterator[Row]:
-        run_id = self.run_state.get()
-        if run_id is None or run_id[0] != self.run_id:
+        if self.run_state.exists():
+            run_id = self.run_state.get()[0]
+        else:
+            run_id = None
+
+        if run_id != self.run_id:
             self.volume_window.clear()
             self.price_window.clear()
             self.run_state.update((self.run_id, ))
 
-        output = []
+            print(key, '상태 변수 초기화')
 
         # 상태 변수 가져오기
         volume_window = deque()
@@ -76,6 +110,7 @@ class AnomalyDetector(StatefulProcessor):
             #price_cooldown = self.price_cooldown.get()
 
         # 이상 감지 시작
+        output = []
         sorted_rows = sorted(rows, key = lambda row: [row.trade_timestamp, row.sequential_id])
         for row in sorted_rows:
             if volume_window and row.trade_timestamp < volume_window[-1][0]:
@@ -107,7 +142,7 @@ class AnomalyDetector(StatefulProcessor):
                 output.append(
                     Row(
                         code = key[0],
-                        trade_price = trade_price,
+                        trade_price = int(trade_price),
                         trade_volume = trade_volume,
                         trade_timestamp = trade_timestamp,
                         timestamp = row.timestamp,
@@ -135,7 +170,7 @@ class AnomalyDetector(StatefulProcessor):
                     output.append(
                         Row(
                             code = key[0],
-                            trade_price = trade_price,
+                            trade_price = int(trade_price),
                             trade_volume = trade_volume,
                             trade_timestamp = trade_timestamp,
                             timestamp = row.timestamp,
@@ -186,21 +221,22 @@ if __name__ == '__main__':
             StructField('trade_timestamp', LongType(), True),
             StructField('timestamp', LongType(), True),
             StructField('ask_bid', StringType(), True),
-            StructField('sequential_id', StringType(), True),
+            StructField('sequential_id', LongType(), True),
             StructField('source', StringType(), True),
             StructField('start', LongType(), True),      
         ]
     )
+    envelope_schema = StructType([StructField('payload', input_schema, True)])
     
     output_schema = StructType(
         [
             StructField('code', StringType(), True),
-            StructField('trade_price', DoubleType(), True),
+            StructField('trade_price', LongType(), True),
             StructField('trade_volume', DoubleType(), True),
             StructField('trade_timestamp', LongType(), True),
             StructField('timestamp', LongType(), True),
             StructField('ask_bid', StringType(), True),
-            StructField('sequential_id', StringType(), True),
+            StructField('sequential_id', LongType(), True),
             StructField('source', StringType(), True),
             StructField('start', LongType(), True),
             StructField('anomaly_type', StringType(), True),
@@ -208,21 +244,32 @@ if __name__ == '__main__':
             StructField('end', LongType(), True),
         ]
     )
+    
+    schema_prefix = '{"schema":' + json.dumps(ALERT_SCHEMA) + ',"payload":'
+
+    partition_map = f.create_map(*[
+        x for code, partition in CRYPTO_PARTITION_MAP.items()
+        for x in (f.lit(code), f.lit(partition))
+    ])
 
     try:
         print('Spark 이상 감지 시작')
 
-        query = input_df.select(f.from_json(f.col('value').cast('string'), schema = input_schema).alias('values'))\
-                    .select(f.col('values.*'))\
+        query = input_df.select(f.from_json(f.col('value').cast('string'), schema = envelope_schema).alias('value'))\
+                    .select(f.col('value.payload.*'))\
                     .groupby('code')\
                     .transformWithState(
-                        statefulProcessor = AnomalyDetector(run_id = datetime.date()),
+                        statefulProcessor = AnomalyDetector(run_id = int(datetime.now().timestamp())),
                         outputStructType = output_schema,
                         outputMode = 'update',
                         timeMode = 'None'
                     )\
                     .select(f.col('code').alias('key'),
-                            f.to_json(f.struct('*')).alias('value'))\
+                            f.concat(f.lit(schema_prefix),
+                                     f.to_json(f.struct('*')),
+                                     f.lit('}')).alias('value'),
+                            f.to_json(f.struct('*')).alias('value'),
+                            partition_map[f.col('code')].cast('int').alias('partition'))\
                     .writeStream\
                     .format('kafka')\
                     .option('kafka.bootstrap.servers', BOOTSTRAP_SERVERS)\

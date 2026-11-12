@@ -1,4 +1,6 @@
 dev/
 data/
+backup/
+__pycache__/
 
 .env

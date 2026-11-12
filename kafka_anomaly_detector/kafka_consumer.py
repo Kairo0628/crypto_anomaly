@@ -21,6 +21,13 @@ BOOTSTRAP_SERVERS = 'broker1:9092,broker2:9092,broker3:9092'
 INPUT_TOPIC = 'anomaly_trade'
 OUTPUT_TOPIC = 'anomaly_kafka'
 
+CRYPTO_PARTITION_MAP = {
+    'KRW-BTC': 0,
+    'KRW-ETH': 1,
+    'KRW-XRP': 2,
+    'KRW-SOL': 3
+}
+
 consumer = Consumer(
     {
         'bootstrap.servers': BOOTSTRAP_SERVERS,
@@ -67,7 +74,9 @@ def main():
             producer.begin_transaction()
 
             try:
-                data = json.loads(msg.value().decode())
+                data_with_schema = json.loads(msg.value().decode())
+                data = data_with_schema['payload']
+                schema = data_with_schema['schema']['fields']
                 code = data['code']
 
                 snapshots = [detector.snapshot(code) for detector in detectors]
@@ -77,11 +86,26 @@ def main():
 
                     if alert_msg:
                         alert_msg['end'] = int(datetime.now().timestamp())
+
+                        alert_msg_with_schema = {
+                            'schema': {
+                            'type': 'struct',
+                            'name': OUTPUT_TOPIC,
+                            'optional': False,
+                            'fields': schema + [
+                                {'type': 'string',  'optional': False, 'field': 'anomaly_type'},
+                                {'type': 'double',  'optional': False, 'field': 'change_rate'},
+                                {'type': 'int64',  'optional': False, 'field': 'end'}
+                            ]
+                            },
+                            'payload': alert_msg
+                        }
                         
                         producer.produce(
                             topic = OUTPUT_TOPIC,
-                            key = data['code'].encode(),
-                            value = json.dumps(alert_msg).encode()
+                            key = code.encode(),
+                            value = json.dumps(alert_msg_with_schema).encode(),
+                            partition = CRYPTO_PARTITION_MAP[code],
                         )
                     
                     if is_alert:
