@@ -1,0 +1,15 @@
+{
+    "name": "PostgresSink",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+        "connection.url": "jdbc:postgresql://postgres:5432/postgres",
+        "connection.user": "postgres",
+        "connection.password": "postgres",
+        "topics": "raw_trade,anomaly_trade,anomaly_kafka,anomaly_spark",
+        "insert.mode": "upsert",
+        "pk.mode": "record_value",
+        "pk.fields": "sequential_id",
+        "auto.create": "true",
+        "tasks.max": "4"
+    }
+}
