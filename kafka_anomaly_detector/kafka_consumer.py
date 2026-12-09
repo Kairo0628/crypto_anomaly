@@ -21,6 +21,9 @@ BOOTSTRAP_SERVERS = 'broker1:9092,broker2:9092,broker3:9092'
 INPUT_TOPIC = 'anomaly_trade'
 OUTPUT_TOPIC = 'anomaly_kafka'
 
+MAX_TRANSACTION_SIZE = 100
+MAX_TRANSACTION_SECONDS = 3.
+
 CRYPTO_PARTITION_MAP = {
     'KRW-BTC': 0,
     'KRW-ETH': 1,
@@ -50,43 +53,64 @@ producer = Producer(
 )
 producer.init_transactions()
 
-detectors = [PriceDetector(), VolumeDetector()]
+def get_snapshots(detectors: list):
+    price_snapshots = [detectors[0].snapshot(code) for code in CRYPTO_PARTITION_MAP.keys()]
+    volume_snapshots = [detectors[1].snapshot(code) for code in CRYPTO_PARTITION_MAP.keys()]
+
+    return price_snapshots, volume_snapshots
+
+
+def restore_snapshots(detectors: list, price_snapshots: list, volume_snapshots: list):
+    price_detector = detectors[0]
+    for code, price_snapshot in zip(CRYPTO_PARTITION_MAP, price_snapshots):
+        price_detector.restore(code, price_snapshot)
+
+    volume_detector = detectors[1]
+    for code, volume_snapshot in zip(CRYPTO_PARTITION_MAP, volume_snapshots):
+        volume_detector.restore(code, volume_snapshot)
+
 
 def main():
     try:
         print('이상 감지 시작')
 
-        count = 0
+        all_msg_count = 0
+
+        first_offsets = {}
+        next_offsets = {}
+        slack_alerts = []
+
+        detectors = [PriceDetector(), VolumeDetector()]
+
+        price_snapshots, volume_snapshots = get_snapshots(detectors)
+        transaction_start_time = datetime.now().timestamp()
+        transaction_msg_count = 0
+        producer.begin_transaction()
+
+        in_transaction = True
+
         while True:
-            msg = consumer.poll(0.1)
+            msg = consumer.poll(0.)
 
-            if msg is None:
-                continue
-
-            if msg.error():
-                print(f'메시지 소비 중 오류 발생: {msg.error()}')
-
-                continue
-
-            alerts = []
-            snapshots = []
-
-            producer.begin_transaction()
+            need_commit = False
 
             try:
-                data_with_schema = json.loads(msg.value().decode())
-                data = data_with_schema['payload']
-                schema = data_with_schema['schema']['fields']
-                code = data['code']
+                if msg is not None and msg.error():
+                    print(f'메시지 소비중 오류 발생: {msg.error()}')
 
-                snapshots = [detector.snapshot(code) for detector in detectors]
+                elif msg is not None:
+                    key = (msg.topic(), msg.partition())
+                    first_offsets.setdefault(key, msg.offset())
 
-                for detector in detectors:
-                    alert_msg, is_alert = detector.update(data)
+                    data_with_schema = json.loads(msg.value().decode())
+                    data = data_with_schema['payload']
+                    schema = data_with_schema['schema']['fields']
+                    code = data['code']
 
-                    if alert_msg:
-                        alert_msg['end'] = int(datetime.now().timestamp())
+                    result = [detector.update(data) for detector in detectors]
+                    detected = [(alert_msg, is_alert) for alert_msg, is_alert in result if alert_msg]
 
+                    for alert_msg, _ in detected:
                         alert_msg_with_schema = {
                             'schema': {
                             'type': 'struct',
@@ -95,7 +119,6 @@ def main():
                             'fields': schema + [
                                 {'type': 'string',  'optional': False, 'field': 'anomaly_type'},
                                 {'type': 'double',  'optional': False, 'field': 'change_rate'},
-                                {'type': 'int64',  'optional': False, 'field': 'end'}
                             ]
                             },
                             'payload': alert_msg
@@ -107,42 +130,66 @@ def main():
                             value = json.dumps(alert_msg_with_schema).encode(),
                             partition = CRYPTO_PARTITION_MAP[code],
                         )
-                    
-                    if is_alert:
-                        alerts.append(alert_msg)
+                        
+                    slack_alerts.extend(alert_msg for alert_msg, is_alert in result if is_alert)
 
-                producer.send_offsets_to_transaction(
-                    [
-                        TopicPartition(
-                            msg.topic(),
-                            msg.partition(),
-                            msg.offset() + 1
-                        )
-                    ],
-                    consumer.consumer_group_metadata()
-                )
+                    if transaction_msg_count == 0:
+                        transaction_start_time = datetime.now().timestamp()
 
-                producer.commit_transaction()
+                    next_offsets[key] = msg.offset() + 1
+                    transaction_msg_count += 1
+
+                    all_msg_count += 1
+                    if all_msg_count % 1_000 == 0:
+                        print(f'{all_msg_count}건의 메시지 처리됨. 최근 메시지: {data}')
+
+                    if detected or transaction_msg_count >= MAX_TRANSACTION_SIZE:
+                        need_commit = True
+
+                if transaction_msg_count > 0 and (need_commit or
+                    datetime.now().timestamp() - transaction_start_time >= MAX_TRANSACTION_SECONDS):
+
+                    producer.send_offsets_to_transaction(
+                        [
+                            TopicPartition(t, p, o) for (t, p), o in next_offsets.items()
+                        ],
+                        consumer.consumer_group_metadata()
+                    )
+
+                    producer.commit_transaction()
+                    in_transaction = False
+
+                    for alert_msg in slack_alerts:
+                        send_slack_alert(alert_msg)
+                    slack_alerts = []
+
+                    price_snapshots, volume_snapshots = get_snapshots(detectors)
+                    first_offsets.clear()
+                    next_offsets.clear()
+                    transaction_msg_count = 0
+
+                    producer.begin_transaction()
+                    in_transaction = True
 
             except Exception:
-                print('트랜잭션 처리 도중 오류 발생')
+                print('이상감지 도중 오류 발생')
                 traceback.print_exc()
+                
+                if in_transaction:
+                    producer.abort_transaction()
+                    in_transaction = False
 
-                producer.abort_transaction()
+                restore_snapshots(detectors, price_snapshots, volume_snapshots)
 
-                for detector, snapshot in zip(detectors, snapshots):
-                    detector.restore(code, snapshot)
+                for (topic, partition), offset in first_offsets.items():
+                    consumer.seek(TopicPartition(topic, partition, offset))
 
-                consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+                first_offsets.clear()
+                next_offsets.clear()
+                transaction_msg_count = 0
 
-                continue
-
-            for alert in alerts:
-                send_slack_alert(alert)
-
-            count += 1
-            if count % 100 == 0:
-                print(f'{count}건의 메시지 처리됨. 최근 메시지: {data}')
+                producer.begin_transaction()
+                in_transaction = True
 
     except KeyboardInterrupt:
         print('이상 감지 종료됨')
