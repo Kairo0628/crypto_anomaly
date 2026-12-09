@@ -35,6 +35,18 @@ producer = Producer(
         }
     )
 
+def make_msg_schema(msg, fields):
+    return {
+    'schema': {
+    'type': 'struct',
+    'name': TOPIC_ANOMALY,
+    'optional': False,
+    'fields': fields
+    },
+    'payload': msg
+    }
+
+
 class MessageCounter:
     """
     전송된 메시지 카운트 클래스
@@ -75,20 +87,10 @@ async def produce_trade(msg):
         'timestamp': msg['timestamp'],
         'ask_bid': msg['ask_bid'],
         'sequential_id': msg['sequential_id'],
-        'source': msg['source'],
-        'start': int(datetime.now().timestamp()),
+        'source': msg['source']
     }
 
-    anomaly_with_schema = {
-        'schema': {
-        'type': 'struct',
-        'name': TOPIC_ANOMALY,
-        'optional': False,
-        'fields': ANOMALY_SCHEMA
-        },
-        'payload': anomaly_msg
-    }
-
+    anomaly_with_schema = make_msg_schema(anomaly_msg, ANOMALY_SCHEMA)
     producer.produce(
         topic = TOPIC_ANOMALY,
         key = code.encode(),
@@ -97,16 +99,7 @@ async def produce_trade(msg):
         on_delivery = anomaly_counter.delivery_callback,
     )
 
-    msg_with_schema = {
-        'schema': {
-        'type': 'struct',
-        'name': TOPIC_RAW,
-        'optional': False,
-        'fields': RAW_SCHEMA
-        },
-        'payload': msg
-    }
-
+    msg_with_schema = make_msg_schema(msg, RAW_SCHEMA)
     producer.produce(
         topic = TOPIC_RAW,
         key = code.encode(),
@@ -127,16 +120,7 @@ async def produce_backfill(code, trades):
     partition = CRYPTO_PARTITION_MAP[code]
 
     for i, trade in enumerate(trades):
-        msg_with_schema = {
-            'schema': {
-            'type': 'struct',
-            'name': TOPIC_RAW,
-            'optional': False,
-            'fields': RAW_SCHEMA
-            },
-            'payload': trade
-        }
-
+        msg_with_schema = make_msg_schema(trade, RAW_SCHEMA)
         producer.produce(
             topic = TOPIC_RAW,
             key = code.encode(),

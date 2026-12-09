@@ -40,21 +40,36 @@ ALERT_SCHEMA = {
         {'type': 'string', 'optional': False, 'field': 'ask_bid'},
         {'type': 'int64',  'optional': False, 'field': 'sequential_id'},
         {'type': 'string', 'optional': False,  'field': 'source'},
-        {'type': 'int64',  'optional': False, 'field': 'start'},
         {'type': 'string', 'optional': False, 'field': 'anomaly_type'},
         {'type': 'double', 'optional': False, 'field': 'change_rate'},
-        {'type': 'int64',  'optional': False, 'field': 'end'},
     ],
 }
 
 class AnomalyDetector(StatefulProcessor):
     def __init__(self, run_id):
+        """
+        run_id: 이상감지 프로세스가 중단되었다가 다시 실행되는 경우
+                카프카와 동일하게 동작되도록 상태 변수를 초기화하는 역할
+        """
+
         super().__init__()
         self.run_id = run_id
 
         print('Run ID:', self.run_id)
 
     def init(self, handle: StatefulProcessorHandle):
+        """
+        상태 변수 정의
+        1. self.run_state: 상태 변수 기록용. 이전 상태 변수와 새로운 상태 변수를 비교하여 초기화하는 역할
+        2. self.volume_window: 거래량 윈도우 ([timestamp, ask_bid, amount])
+        3. self.price_window: 체결가 윈도우 ([timestamp, price])
+
+        체결가 윈도우의 price를 Spark로 읽는 경우 소수점이 존재하여 LongType 불가능
+        -> DoubleType으로 받고 int()로 강제 타입 캐스팅
+
+        Spark는 이상감지시 알림을 전송하지 않으므로 쿨다운은 주석 처리함
+        """
+
         self.handle = handle
 
         run_id_schema = StructType([StructField('run_id', LongType(), True)])
@@ -84,6 +99,14 @@ class AnomalyDetector(StatefulProcessor):
         #self.price_cooldown = handle.getValueState('price_cooldown', cooldown_schema)
 
     def handleInputRows(self, key, rows, timerValues) -> Iterator[Row]:
+        """
+        입력 배치 처리
+        for 반복문을 이용하여 rows의 개별 객체 단위 처리(메시지 단위 처리)
+        카프카 컨슈머 기반 이상감지 프로세스와 동일 로직
+
+        상태 변수는 배치당 한 번만 불러오고, 배치에 포함된 모든 메시지 처리 후 갱신
+        """
+
         if self.run_state.exists():
             run_id = self.run_state.get()[0]
         else:
@@ -94,7 +117,7 @@ class AnomalyDetector(StatefulProcessor):
             self.price_window.clear()
             self.run_state.update((self.run_id, ))
 
-            print(key, '상태 변수 초기화')
+            print(key[0], '상태 변수 초기화')
 
         # 상태 변수 가져오기
         volume_window = deque()
@@ -149,10 +172,8 @@ class AnomalyDetector(StatefulProcessor):
                         ask_bid = ask_bid,
                         sequential_id = row.sequential_id,
                         source = row.source,
-                        start = row.start,
                         anomaly_type = 'volume',
                         change_rate = round(amount_rate, 4),
-                        end = int(datetime.now().timestamp())
                     )
                 )
 
@@ -177,10 +198,8 @@ class AnomalyDetector(StatefulProcessor):
                             ask_bid = ask_bid,
                             sequential_id = row.sequential_id,
                             source = row.source,
-                            start = row.start,
                             anomaly_type = 'price',
                             change_rate = round(price_change_rate, 4),
-                            end = int(datetime.now().timestamp())
                         )
                     )
             
@@ -222,10 +241,10 @@ if __name__ == '__main__':
             StructField('timestamp', LongType(), True),
             StructField('ask_bid', StringType(), True),
             StructField('sequential_id', LongType(), True),
-            StructField('source', StringType(), True),
-            StructField('start', LongType(), True),      
+            StructField('source', StringType(), True),    
         ]
     )
+    # 브로커에 적재된 메시지는 {"schema": ..., "payload": ...} 형태
     envelope_schema = StructType([StructField('payload', input_schema, True)])
     
     output_schema = StructType(
@@ -238,15 +257,15 @@ if __name__ == '__main__':
             StructField('ask_bid', StringType(), True),
             StructField('sequential_id', LongType(), True),
             StructField('source', StringType(), True),
-            StructField('start', LongType(), True),
             StructField('anomaly_type', StringType(), True),
             StructField('change_rate', DoubleType(), True),
-            StructField('end', LongType(), True),
         ]
     )
     
+    # 출력 데이터의 형태를 {"schema":..., "payload": ...} 형태로 지정
     schema_prefix = '{"schema":' + json.dumps(ALERT_SCHEMA) + ',"payload":'
 
+    # 출력 메시지가 브로커에 적재될 파티션 명시
     partition_map = f.create_map(*[
         x for code, partition in CRYPTO_PARTITION_MAP.items()
         for x in (f.lit(code), f.lit(partition))

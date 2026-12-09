@@ -54,5 +54,4 @@ ANOMALY_SCHEMA = [
     {'type': 'string',  'optional': False, 'field': 'ask_bid'},
     {'type': 'int64',  'optional': False, 'field': 'sequential_id'},
     {'type': 'string',  'optional': False, 'field': 'source'},
-    {'type': 'int64',  'optional': False, 'field': 'start'},
 ]
