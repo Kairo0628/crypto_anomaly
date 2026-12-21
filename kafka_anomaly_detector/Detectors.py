@@ -28,7 +28,7 @@ class VolumeDetector:
         self.windows = {} # {'code', 'ask_bid', 'amount'}
         self.alert_time = {} # 각 종목별 가장 최근 이상 감지 시간
 
-    def evict(self, code, window, timestamp):
+    def evict(self, window, timestamp):
         """
         새로 들어온 메시지의 timestamp 값을 받아 오래된 메시지 순서대로 확인하여
         1분(window_length)이 지난 경우 제거 및 총 거래 대금(totals) 갱신

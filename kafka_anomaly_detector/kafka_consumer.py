@@ -1,5 +1,5 @@
 """
-코드 실행: python -u main.py
+코드 실행: python -u kafka_consumer.py
 
 메시지를 받아 트랜잭션 처리
 각 메시지는 두 개의 이상 감지기를 통해 이상 여부 판단
@@ -74,19 +74,27 @@ def main():
     try:
         print('이상 감지 시작')
 
+        # 전체 메시지 카운터, 실행 상태 여부를 확인하기 위함
         all_msg_count = 0
 
+        # 트랜잭션 시작 전 오프셋 기록
         first_offsets = {}
+        # 트랜잭션 중간 오프셋 기록, 커밋 후 first_offsets에 값을 덮어씀
         next_offsets = {}
         slack_alerts = []
 
         detectors = [PriceDetector(), VolumeDetector()]
 
+        # 트랜잭션 시작 전 윈도우 값 가져오기
         price_snapshots, volume_snapshots = get_snapshots(detectors)
+        # 트랜잭션 시작 시간 및 트랜잭션 내부에서 처리한 메시지 수
+        # 트랜잭션이 시작된지 3초가 지났거나 메시지를 100개 처리한 경우 커밋후 초기화
         transaction_start_time = datetime.now().timestamp()
         transaction_msg_count = 0
         producer.begin_transaction()
 
+        # 트랜잭션이 시작되었는지 확인
+        # 예외처리에서 트랜잭션이 시작된 상태라면 abort하기 위함
         in_transaction = True
 
         while True:
@@ -107,6 +115,7 @@ def main():
                     schema = data_with_schema['schema']['fields']
                     code = data['code']
 
+                    # 이상감지 수행
                     result = [detector.update(data) for detector in detectors]
                     detected = [(alert_msg, is_alert) for alert_msg, is_alert in result if alert_msg]
 
@@ -133,22 +142,28 @@ def main():
                         
                     slack_alerts.extend(alert_msg for alert_msg, is_alert in result if is_alert)
 
+                    # 트랜잭션의 첫 번째 메시지인 경우 시간 기록
                     if transaction_msg_count == 0:
                         transaction_start_time = datetime.now().timestamp()
 
                     next_offsets[key] = msg.offset() + 1
                     transaction_msg_count += 1
 
+                    # 전체 메시지 처리 수 기록
                     all_msg_count += 1
                     if all_msg_count % 1_000 == 0:
                         print(f'{all_msg_count}건의 메시지 처리됨. 최근 메시지: {data}')
 
+                    # 커밋 기준 1. 트랜잭션 내부에서 메시지를 100개 처리한 경우
                     if detected or transaction_msg_count >= MAX_TRANSACTION_SIZE:
                         need_commit = True
 
+                # 커밋 기준 2. 트랜잭션이 3초 이상 지난 경우
+                # 메시지가 들어오지 않더라도(msg is None) 시간이 지날 수 있으므로 반드시 수행
                 if transaction_msg_count > 0 and (need_commit or
                     datetime.now().timestamp() - transaction_start_time >= MAX_TRANSACTION_SECONDS):
 
+                    # 오프셋 갱신
                     producer.send_offsets_to_transaction(
                         [
                             TopicPartition(t, p, o) for (t, p), o in next_offsets.items()
@@ -159,15 +174,19 @@ def main():
                     producer.commit_transaction()
                     in_transaction = False
 
+                    # 슬랙으로 알림 발생
                     for alert_msg in slack_alerts:
                         send_slack_alert(alert_msg)
                     slack_alerts = []
 
+                    # 스냅샷을 커밋 이후로 업데이트
+                    # 기록해둔 오프셋, 트랜잭션에서 처리된 메시지 수를 초기화
                     price_snapshots, volume_snapshots = get_snapshots(detectors)
                     first_offsets.clear()
                     next_offsets.clear()
                     transaction_msg_count = 0
 
+                    # 트랜잭션 재시작
                     producer.begin_transaction()
                     in_transaction = True
 
