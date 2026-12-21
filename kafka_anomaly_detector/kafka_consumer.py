@@ -12,7 +12,7 @@ import json
 import traceback
 from datetime import datetime
 
-from confluent_kafka import Consumer, Producer, TopicPartition
+from confluent_kafka import Consumer, Producer, TopicPartition, KafkaException, KafkaError
 
 from Detectors import PriceDetector, VolumeDetector
 from SlackAlert import send_slack_alert
@@ -190,9 +190,14 @@ def main():
                     producer.begin_transaction()
                     in_transaction = True
 
-            except Exception:
+            except Exception as e:
                 print('이상감지 도중 오류 발생')
                 traceback.print_exc()
+
+                err = e.args[0] if isinstance(e, KafkaException) and e.args else e
+                if isinstance(err, KafkaError) and not (err.retriable() or err.txn_requires_abort()):
+                    print('이상감지 프로세스 복구 불가')
+                    raise
                 
                 if in_transaction:
                     producer.abort_transaction()

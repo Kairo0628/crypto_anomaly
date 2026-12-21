@@ -89,7 +89,7 @@ class VolumeDetector:
         if window and trade_timestamp < window[-1][0]:
             return None, None
         
-        self.evict(code, window, trade_timestamp)
+        self.evict(window, trade_timestamp)
 
         if window and window[-1][0] == trade_timestamp and window[-1][1] == ask_bid:
             window[-1][2] += amount
