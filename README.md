@@ -23,7 +23,8 @@
 
 ### 아키텍처 다이어그램
 ![](image/architecture.png)
-- Upbit에서 **체결 데이터(Trade Data)**를 Websocket과 REST API 두 가지 방식으로 가져온다.
+
+- Upbit에서 체결 데이터(Trade)를 Websocket과 REST API 두 가지 방식으로 가져온다.
     - **Websocket**: 실시간
     - **API**: Backfill
 - 파이프라인은 모두 개별 도커 컨테이너로 구축하며, docker-compose로 작성된다.
@@ -61,6 +62,7 @@ crypto_anomaly
     - API를 이용하여 누락된 체결 데이터를 수집한다.
     - Websocket을 통해 받아온 종목별 첫 번째 데이터와 체크포인트로 가져온 지난 마지막 데이터의 sequential_id 범위를 수집한다.
     - 누락된 메시지는 최대 5,000개 까지만 수집한다.
+    - Upbit의 요청 제한(초당 10회)을 준수하기 위해 초당 8회 호출한 경우 잠시 대기한다.
 - **kafka_producer.py**
     - 프로듀서와 메시지 전송 요청 과정(`produce()`)을 정의한다.
     - 메시지를 전송할 때 스키마를 포함한 형태로 변환하여 전송한다.
@@ -73,7 +75,7 @@ crypto_anomaly
 
 **kafka_anomaly_detector**: 이상 감지 1
 - **SlackAlert.py**
-    - 이상 감지된 경우, 슬랙으로 메시지를 전송한다.
+    - 슬랙으로 메시지를 전송한다.
 - **Detectors.py**
     - 이상 감지기 클래스(PriceDetector, VolumeDetector) 정의
     - 이상 감지기는 1분 길이의 윈도우 방식을 이용
@@ -83,10 +85,12 @@ crypto_anomaly
         - 총 거래액$(거래량 X 체결가)$을 이용하여 윈도우 내부 전체 거래량 대비 33% 비율의 거래가 발생했다면 이상감지
         - ask_bid, timestamp 필드를 이용하여 분할된 동일 거래를 판단하고, 하나의 거래로 합하여 계산
     - 이상 감지 발생시 1분의 알람 쿨타임 존재. 쿨타임 동안 메시지는 발행되지만 알람은 발생하지 않음
-    - 메시지 전송 도중 오류 발생시 이상 감지기를 이전 상태로 되돌리도록 Snapshot, Restore 함수 구현
+    - 메시지 전송 도중 오류 발생시 이상 감지기를 이전 상태로 되돌리도록 snapshot(), restore() 함수 구현
 - **kafka_consumer.py**
     - 카프카를 이용한 이상 감지 과정을 통합
-    - Consumer + Producer 및 트랜잭션을 이용하여 Exactly Once 보장
+    - 트랜잭션 프로듀서와 컨슈머의 오프셋 커밋을 트랜잭션에 포함시키는 구조를 사용하여 Exactly Once 보장
+    - 트랜잭션 begin-commit 오버헤드를 감소시키기 위해 트랜잭션 하나에서 메시지를 최대 100개까지 처리 후 커밋 및 트랜잭션이 3초 지난 경우 커밋
+    - 이상감지된 경우 즉시 트랜잭션 커밋
 
 **spark_anomaly_detector**: 이상 감지 2
 - **spark_detector.py**
